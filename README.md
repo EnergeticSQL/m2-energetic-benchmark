@@ -54,6 +54,8 @@ bin/magento energetic-benchmark:generate-targets 3 --store-id=1 --auto --custome
 bin/magento energetic-benchmark:generate-targets 3 --use-samples
 ```
 
+After generating targets you can run main benchmark with:
+
 ```bash
 php vendor/energetic/m2-energetic-benchmark/benchmark/run_benchmark.php
 ```

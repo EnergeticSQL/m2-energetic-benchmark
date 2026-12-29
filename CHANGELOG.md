@@ -1,3 +1,4 @@
+<!-- markdownlint-disable MD024 -->
 # Changelog
 
 ## [1.2.0]
@@ -16,6 +17,7 @@
 
 - **Flaky fixture scheduler PID read** — the fixture worker now writes `process.pid` atomically (temporary file + `rename`), and the harness treats a missing or incomplete PID file as "not ready yet" instead of throwing `Benchmark fixture scheduler PID is invalid.`.
 - **Module state mismatch after concurrent Magento CLI activity** — the benchmark waits for Magento cron groups (`CRON_<group>` locks via `Magento\Framework\Lock\LockManagerInterface`) to be idle before toggling modules and retries the transition once before failing.
+- **Concurrent `setup:di:compile` failures during generated/code cleanup** — a compile that fails with a `Warning!rmdir` from a concurrent Magento process is retried up to two more times with a two-second delay between attempts instead of failing after the first retry.
 
 ### Full Changelog
 

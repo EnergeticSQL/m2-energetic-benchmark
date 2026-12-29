@@ -163,10 +163,12 @@ if ($command === 'module:status') {
     }
 } elseif ($command === 'setup:di:compile' && getenv('FAIL_DI_COMPILE_RMDIR_ONCE') === '1') {
     $failureMarker = getenv('MAGE_ROOT') . '/app/etc/di-compile-rmdir-failed-once';
+    $failureCount = is_file($failureMarker) ? (int) file_get_contents($failureMarker) : 0;
+    $failuresAllowed = (int) getenv('FAIL_DI_COMPILE_RMDIR_TIMES');
     if (getenv('FAIL_DI_COMPILE_RMDIR_ALWAYS') === '1'
-        || !is_file($failureMarker)
+        || $failureCount < $failuresAllowed
     ) {
-        file_put_contents($failureMarker, '1');
+        file_put_contents($failureMarker, (string) ($failureCount + 1));
         fwrite(STDERR, "The directory cannot be deleted Warning!rmdir(/var/www/html/generated/code): Directory not empty\n");
         exit(1);
     }
@@ -549,7 +551,8 @@ function runBenchmarkFixture(
     bool $failDiCompileRmdirAlways = false,
     bool $waitAfterTrigger = false,
     string $flakyModuleToggleOnce = '0',
-    string $persistentModuleToggleNoop = '0'
+    string $persistentModuleToggleNoop = '0',
+    string $failDiCompileRmdirTimes = '1'
 ): array
 {
     $environment = [
@@ -563,6 +566,7 @@ function runBenchmarkFixture(
         'BLOCK_DI_COMPILE' => $blockDiCompile ? '1' : '0',
         'BLOCK_BENCHMARK' => $blockBenchmark ? '1' : '0',
         'FAIL_DI_COMPILE_RMDIR_ONCE' => $failDiCompileRmdirOnce ? '1' : '0',
+        'FAIL_DI_COMPILE_RMDIR_TIMES' => $failDiCompileRmdirTimes,
         'FAIL_DI_COMPILE_RMDIR_ALWAYS' => $failDiCompileRmdirAlways ? '1' : '0',
         'BENCHMARK_WAIT_AFTER_TRIGGER' => $waitAfterTrigger ? '1' : '0',
         'FLAKY_MODULE_TOGGLE_ONCE' => $flakyModuleToggleOnce,
@@ -1163,6 +1167,50 @@ try {
         'Transient rmdir compile failure should be recovered without surfacing the initial warning.'
     );
 
+    $diCompileRmdirDoubleFixture = $fixture . '-di-compile-rmdir-retry-twice';
+    $diCompileRmdirDoubleBin = $diCompileRmdirDoubleFixture . '/bin';
+    $diCompileRmdirDoubleLog = $diCompileRmdirDoubleFixture . '/commands.log';
+    $diCompileRmdirDoubleRoot = prepareBenchmarkFixture(
+        $diCompileRmdirDoubleFixture,
+        $diCompileRmdirDoubleBin,
+        $diCompileRmdirDoubleLog
+    );
+    [$diCompileRmdirDoubleCode, $diCompileRmdirDoubleOutput] = runBenchmarkFixture(
+        $runner,
+        $diCompileRmdirDoubleRoot,
+        $diCompileRmdirDoubleBin,
+        $diCompileRmdirDoubleLog,
+        false,
+        false,
+        false,
+        '2',
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        '0',
+        '0',
+        '2'
+    );
+    assertBenchmark(
+        $diCompileRmdirDoubleCode === 0,
+        'Benchmark did not recover from two consecutive generated/code rmdir errors: '
+            . $diCompileRmdirDoubleOutput
+    );
+    $diCompileRmdirDoubleCommands = file_get_contents($diCompileRmdirDoubleLog);
+    assertBenchmark(
+        substr_count($diCompileRmdirDoubleCommands, 'magento setup:di:compile') === 6,
+        'Two transient rmdir failures must add exactly two retries to the module-state transitions.'
+    );
+    assertBenchmark(
+        strpos($diCompileRmdirDoubleOutput, 'Warning!rmdir') === false,
+        'Transient rmdir compile failures should be recovered without surfacing the warnings.'
+    );
+
     $diCompileRmdirPersistentFixture = $fixture . '-di-compile-rmdir-persistent';
     $diCompileRmdirPersistentBin = $diCompileRmdirPersistentFixture . '/bin';
     $diCompileRmdirPersistentLog = $diCompileRmdirPersistentFixture . '/commands.log';
@@ -1190,12 +1238,12 @@ try {
     );
     assertBenchmark(
         $diCompileRmdirPersistentCode !== 0,
-        'Persistent generated/code rmdir failures must fail after the single retry.'
+        'Persistent generated/code rmdir failures must fail after exhausting the compile attempts.'
     );
     $diCompileRmdirPersistentCommands = file_get_contents($diCompileRmdirPersistentLog);
     assertBenchmark(
-        substr_count($diCompileRmdirPersistentCommands, 'magento setup:di:compile') === 4,
-        'A persistent generated/code rmdir failure exceeded one retry for the failed transition and one retry for recovery.'
+        substr_count($diCompileRmdirPersistentCommands, 'magento setup:di:compile') === 6,
+        'A persistent generated/code rmdir failure should use all compile attempts for the failed transition and for recovery.'
     );
     assertBenchmark(
         strpos($diCompileRmdirPersistentOutput, 'Warning!rmdir') !== false,
@@ -1511,6 +1559,7 @@ try {
     removeBenchmarkFixture($fixture . '-module-failure');
     removeBenchmarkFixture($fixture . '-di-compile-failure');
     removeBenchmarkFixture($fixture . '-di-compile-rmdir-retry');
+    removeBenchmarkFixture($fixture . '-di-compile-rmdir-retry-twice');
     removeBenchmarkFixture($fixture . '-di-compile-rmdir-persistent');
     removeBenchmarkFixture($fixture . '-interrupt');
     removeBenchmarkFixture($fixture . '-compile-interrupt');

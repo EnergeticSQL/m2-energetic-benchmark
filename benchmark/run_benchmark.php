@@ -94,6 +94,8 @@ final class EnergeticBenchmarkRunner
     private const MODULE_STATE_VERIFY_READS = 2;
     private const CRON_IDLE_WAIT_SECONDS = 30;
     private const CRON_LOCK_PREFIX = 'CRON_';
+    private const GENERATED_CODE_RMDIR_ATTEMPTS = 3;
+    private const GENERATED_CODE_RMDIR_RETRY_DELAY_MICROSECONDS = 2000000;
 
     private $magentoRoot;
     private $benchmarkDirectory;
@@ -1860,15 +1862,25 @@ final class EnergeticBenchmarkRunner
         }
         exec($command, $output, $status);
         $this->assertNotInterrupted();
-        if ($status !== 0
+        $attempt = 1;
+        while ($status !== 0
             && $retryOnGeneratedCodeRmdirWarning
+            && $attempt < self::GENERATED_CODE_RMDIR_ATTEMPTS
             && strpos(implode(PHP_EOL, $output), 'Warning!rmdir') !== false
         ) {
+            $attempt++;
             $output = [];
             $status = 0;
             if ($this->debug) {
-                echo sprintf("Retrying %s after generated/code rmdir warning\n", $command);
+                echo sprintf(
+                    "Retrying %s after generated/code rmdir warning (attempt %d/%d)\n",
+                    $command,
+                    $attempt,
+                    self::GENERATED_CODE_RMDIR_ATTEMPTS
+                );
             }
+            usleep(self::GENERATED_CODE_RMDIR_RETRY_DELAY_MICROSECONDS);
+            $this->assertNotInterrupted();
             exec($command, $output, $status);
             $this->assertNotInterrupted();
         }

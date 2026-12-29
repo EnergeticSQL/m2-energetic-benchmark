@@ -1,6 +1,25 @@
 <!-- markdownlint-disable MD024 -->
 # Changelog
 
+## [1.2.1]
+
+### Added
+
+- **Generated/code rmdir failure fixture** — the Magento CLI stub in `benchmark/run_benchmark_test.php` now accepts `FAIL_DI_COMPILE_RMDIR_TIMES`, so tests can simulate more than one consecutive `Warning!rmdir` failure. Adds the `di-compile-rmdir-retry-twice` fixture covering two consecutive rmdir failures.
+
+### Changed
+
+- **README run instructions** — `README.md` now states that the main benchmark is run after generating targets.
+- **Changelog lint directive** — `CHANGELOG.md` starts with `<!-- markdownlint-disable MD024 -->`, allowing repeated release headings.
+
+### Fixed
+
+- **Concurrent `setup:di:compile` failures during generated/code cleanup** — a compile that fails with a `Warning!rmdir` from a concurrent Magento process is retried up to two more times (three attempts in total) with a two-second delay between attempts instead of failing after the first retry. `benchmark/run_benchmark.php` gains the `GENERATED_CODE_RMDIR_ATTEMPTS` and `GENERATED_CODE_RMDIR_RETRY_DELAY_MICROSECONDS` constants, and the persistent-failure test now expects six compile invocations (three per transition and recovery).
+
+### Full Changelog
+
+[https://github.com/M2Energetic/m2-energetic-benchmark/compare/1.2.0...1.2.1](https://github.com/M2Energetic/m2-energetic-benchmark/compare/1.2.0...1.2.1)
+
 ## [1.2.0]
 
 ### Added
@@ -17,7 +36,6 @@
 
 - **Flaky fixture scheduler PID read** — the fixture worker now writes `process.pid` atomically (temporary file + `rename`), and the harness treats a missing or incomplete PID file as "not ready yet" instead of throwing `Benchmark fixture scheduler PID is invalid.`.
 - **Module state mismatch after concurrent Magento CLI activity** — the benchmark waits for Magento cron groups (`CRON_<group>` locks via `Magento\Framework\Lock\LockManagerInterface`) to be idle before toggling modules and retries the transition once before failing.
-- **Concurrent `setup:di:compile` failures during generated/code cleanup** — a compile that fails with a `Warning!rmdir` from a concurrent Magento process is retried up to two more times with a two-second delay between attempts instead of failing after the first retry.
 
 ### Full Changelog
 

@@ -89,6 +89,11 @@ final class EnergeticBenchmarkRunner
     private const SCHEDULER_START_WAIT_SECONDS = 10;
     private const SCHEDULER_STOP_WAIT_SECONDS = 5;
     private const SCHEDULER_WAIT_STEP_MICROSECONDS = 100000;
+    private const MODULE_STATE_ATTEMPTS = 2;
+    private const MODULE_STATE_VERIFY_WAIT_STEP_MICROSECONDS = 200000;
+    private const MODULE_STATE_VERIFY_READS = 2;
+    private const CRON_IDLE_WAIT_SECONDS = 30;
+    private const CRON_LOCK_PREFIX = 'CRON_';
 
     private $magentoRoot;
     private $benchmarkDirectory;
@@ -1064,6 +1069,17 @@ final class EnergeticBenchmarkRunner
         throw new RuntimeException('Magento returned an unexpected ' . $moduleName . ' module status.');
     }
 
+    private function readModuleState(string $moduleName, bool $required): ?bool
+    {
+        $state = $this->readOptionalModuleEnabled($moduleName);
+        if ($required
+            && $state === null
+        ) {
+            throw new RuntimeException($moduleName . ' module does not exist.');
+        }
+        return $state;
+    }
+
     private function setModuleEnabled(bool $enabled): void
     {
         $this->setModuleStates($enabled, $enabled);
@@ -1101,49 +1117,156 @@ final class EnergeticBenchmarkRunner
 
     private function setRequiredModuleEnabled(bool $enabled): bool
     {
-        $action = $enabled ? 'module:enable' : 'module:disable';
-        if ($this->readModuleEnabled() === $enabled) {
-            return false;
-        }
-
-        $changed = $this->executeCommandAllowNoModuleChanges(
-            [PHP_BINARY, $this->magentoRoot . '/bin/magento', $action, 'Energetic_M2Energetic'],
-            'Could not run Magento ' . $action . ' for Energetic_M2Energetic.'
-        );
-        if ($this->readModuleEnabled() !== $enabled) {
-            throw new RuntimeException('Magento module status does not match the requested state.');
-        }
-
-        return $changed;
+        return $this->ensureModuleState('Energetic_M2Energetic', $enabled, true);
     }
 
     private function setOptionalModuleEnabled(bool $enabled): bool
     {
-        $currentState = $this->readOptionalModuleEnabled();
+        return $this->ensureModuleState('Energetic_M2EnergeticCollector', $enabled, false);
+    }
+
+    /**
+     * Transitions a module to the requested state and retries once when the
+     * observed state does not match, e.g. because a concurrent Magento CLI or
+     * cron process interfered with the module state write.
+     *
+     * @return bool true when the module state was actually changed
+     */
+    private function ensureModuleState(string $moduleName, bool $enabled, bool $required): bool
+    {
+        $currentState = $this->readModuleState($moduleName, $required);
         if ($currentState === $enabled) {
             return false;
         }
 
-        $action = $enabled ? 'module:enable' : 'module:disable';
-        $this->executeCommandIgnoringResultCode(
-            [PHP_BINARY, $this->magentoRoot . '/bin/magento', $action, 'Energetic_M2EnergeticCollector']
-        );
+        $this->waitForCronGroupsIdle();
 
-        if ($currentState === null) {
+        $action = $enabled ? 'module:enable' : 'module:disable';
+        $command = [PHP_BINARY, $this->magentoRoot . '/bin/magento', $action, $moduleName];
+
+        if (!$required
+            && $currentState === null
+        ) {
+            // The optional module is not installed; Magento reports an error and
+            // nothing has to be compiled.
+            $this->executeCommandCaptureResult($command);
             return false;
         }
 
-        $newState = $this->readOptionalModuleEnabled();
-        if ($newState === null
-            || $newState !== $enabled
-        ) {
-            throw new RuntimeException('Energetic_M2EnergeticCollector module status does not match the requested state.');
+        $result = null;
+        for ($attempt = 1; $attempt <= self::MODULE_STATE_ATTEMPTS; $attempt++) {
+            $result = $this->executeCommandCaptureResult($command);
+            if ($this->waitForModuleState($moduleName, $enabled, $required)) {
+                return !$result['no_changes'];
+            }
+            if ($attempt < self::MODULE_STATE_ATTEMPTS) {
+                $this->debugMessage(sprintf(
+                    'Retrying %s %s because the module state does not match the requested state yet',
+                    $action,
+                    $moduleName
+                ));
+            }
         }
 
-        return true;
+        $error = sprintf(
+            '%s module status does not match the requested state (%s). Command exit code: %d.',
+            $moduleName,
+            $enabled ? 'enabled' : 'disabled',
+            $result['status']
+        );
+        if ($result['output'] !== '') {
+            $error .= ' Command output: ' . substr($result['output'], 0, 4000);
+        }
+        throw new RuntimeException($error);
     }
 
-    private function executeCommandIgnoringResultCode(array $arguments): void
+    /**
+     * Reads the module state a few times to give a concurrent Magento process
+     * time to persist the change before treating it as a failure.
+     */
+    private function waitForModuleState(string $moduleName, bool $enabled, bool $required): bool
+    {
+        for ($read = 1; $read <= self::MODULE_STATE_VERIFY_READS; $read++) {
+            if ($this->readModuleState($moduleName, $required) === $enabled) {
+                return true;
+            }
+            if ($read < self::MODULE_STATE_VERIFY_READS) {
+                usleep(self::MODULE_STATE_VERIFY_WAIT_STEP_MICROSECONDS);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Waits until no Magento cron group is being processed, because cron:run
+     * runs Magento CLI in parallel and may interfere with module state changes.
+     */
+    private function waitForCronGroupsIdle(): void
+    {
+        $lockManager = null;
+        $groupIds = [];
+        try {
+            $lockManager = $this->objectManager->get(\Magento\Framework\Lock\LockManagerInterface::class);
+            $cronGroups = $this->objectManager->get(\Magento\Cron\Model\Groups\Config\Data::class)->get();
+            if (is_array($cronGroups)) {
+                $groupIds = array_map('strval', array_keys($cronGroups));
+            }
+        } catch (\Throwable $exception) {
+            $this->debugMessage(sprintf(
+                'Cannot inspect Magento cron locks: %s',
+                $exception->getMessage()
+            ));
+            return;
+        }
+        if (!$lockManager instanceof \Magento\Framework\Lock\LockManagerInterface
+            || !$groupIds
+        ) {
+            return;
+        }
+
+        $maxIterations = (int) ceil(
+            self::CRON_IDLE_WAIT_SECONDS * 1000000 / self::SCHEDULER_WAIT_STEP_MICROSECONDS
+        );
+        for ($attempt = 0; $attempt < $maxIterations; $attempt++) {
+            $this->assertNotInterrupted();
+            $locked = [];
+            foreach ($groupIds as $groupId) {
+                if ($lockManager->isLocked(self::CRON_LOCK_PREFIX . $groupId)) {
+                    $locked[] = $groupId;
+                }
+            }
+            if (!$locked) {
+                return;
+            }
+            if ($attempt === 0) {
+                $this->debugMessage(sprintf(
+                    'Waiting for Magento cron group(s) to finish: %s',
+                    implode(', ', $locked)
+                ));
+            }
+            usleep(self::SCHEDULER_WAIT_STEP_MICROSECONDS);
+        }
+        $this->debugMessage(sprintf(
+            'Continuing while Magento cron group(s) are still busy after %d seconds: %s',
+            self::CRON_IDLE_WAIT_SECONDS,
+            implode(', ', $locked)
+        ));
+    }
+
+    private function debugMessage(string $message): void
+    {
+        if ($this->debug) {
+            echo $message . PHP_EOL;
+        }
+    }
+
+    /**
+     * Runs a Magento CLI command and keeps its exit code and output for
+     * diagnostics instead of failing immediately.
+     *
+     * @return array{status: int, output: string, no_changes: bool}
+     */
+    private function executeCommandCaptureResult(array $arguments): array
     {
         $shellCommand = implode(' ', array_map('escapeshellarg', $arguments)) . ' 2>&1';
         $output = [];
@@ -1156,6 +1279,12 @@ final class EnergeticBenchmarkRunner
         if ($this->debug) {
             echo sprintf("Finished %s\n", $shellCommand);
         }
+        return [
+            'status' => $status,
+            'output' => trim(implode(PHP_EOL, $output)),
+            'no_changes' => $status === 1
+                && in_array('No modules were changed.', array_map('trim', $output), true),
+        ];
     }
 
     private function initializeProgressBar(): void
@@ -1282,36 +1411,6 @@ final class EnergeticBenchmarkRunner
         }
 
         $this->displayFallbackProgress();
-    }
-
-    private function executeCommandAllowNoModuleChanges(array $arguments, string $error): bool
-    {
-        $shellCommand = implode(' ', array_map('escapeshellarg', $arguments)) . ' 2>&1';
-        $output = [];
-        $status = 0;
-        if ($this->debug) {
-            echo sprintf("Executing %s\n", $shellCommand);
-        }
-        exec($shellCommand, $output, $status);
-        $this->assertNotInterrupted();
-        if ($this->debug) {
-            echo sprintf("Finished %s\n", $shellCommand);
-        }
-        if ($status === 0) {
-            return true;
-        }
-        if ($status === 1
-            && in_array('No modules were changed.', array_map('trim', $output), true)
-        ) {
-            return false;
-        }
-
-        $commandOutput = trim(implode(PHP_EOL, $output));
-        $error .= sprintf(' Command exit code: %d.', $status);
-        if ($commandOutput !== '') {
-            $error .= ' Command output: ' . substr($commandOutput, 0, 4000);
-        }
-        throw new RuntimeException($error);
     }
 
     private function createTemporaryDirectory(): string

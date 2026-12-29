@@ -122,6 +122,20 @@ if ($command === 'module:status') {
         fwrite(STDERR, "Injected module:disable failure detail\n");
         exit(2);
     }
+    if ($module === 'Energetic_M2EnergeticCollector'
+        && getenv('PERSISTENT_MODULE_TOGGLE_NOOP') === '1'
+    ) {
+        echo "Module state change did not persist.\n";
+        exit(0);
+    }
+    if ($module === 'Energetic_M2EnergeticCollector'
+        && getenv('FLAKY_MODULE_TOGGLE_ONCE') === '1'
+        && !is_file(getenv('MAGE_ROOT') . '/app/etc/module-toggle-flaked')
+    ) {
+        file_put_contents(getenv('MAGE_ROOT') . '/app/etc/module-toggle-flaked', '1');
+        echo "Module state change did not persist.\n";
+        exit(0);
+    }
     $state = file_get_contents($statePath);
     $stateKey = strtoupper($module) . '_ENABLED=';
     preg_match('/^' . preg_quote($stateKey, '/') . '([01])$/m', $state, $matches);
@@ -179,7 +193,11 @@ $lock = fopen($directory . '/process.lock', 'c');
 if (false === $lock || !flock($lock, LOCK_EX | LOCK_NB)) exit(1);
 $server = @stream_socket_server('tcp://127.0.0.1:' . getenv('BENCHMARK_SCHEDULER_PORT'));
 if (false === $server) exit(2);
-file_put_contents($directory . '/process.pid', getmypid() . PHP_EOL, LOCK_EX);
+$pidFile = $directory . '/process.pid';
+$pidTemporary = $pidFile . '.tmp';
+file_put_contents($pidTemporary, getmypid() . PHP_EOL);
+@chmod($pidTemporary, 0644);
+rename($pidTemporary, $pidFile);
 file_put_contents(getenv('BENCHMARK_LOG'), "scheduler-started\n", FILE_APPEND);
 pcntl_async_signals(true);
 pcntl_signal(SIGTERM, static function () use ($server, $directory) {
@@ -439,8 +457,8 @@ function startBenchmarkFixtureScheduler(string $root, string $log)
     exec($command);
 
     for ($attempt = 0; $attempt < 100; $attempt++) {
-        if (is_file($root . '/var/energetic/scheduler/process.pid')) {
-            $pid = readBenchmarkSchedulerPid($root);
+        $pid = readBenchmarkSchedulerPidOrNull($root);
+        if (null !== $pid) {
             $socket = @stream_socket_client(
                 'tcp://127.0.0.1:' . $port,
                 $errorCode,
@@ -455,28 +473,38 @@ function startBenchmarkFixtureScheduler(string $root, string $log)
         usleep(10000);
     }
 
-    if (is_file($root . '/var/energetic/scheduler/process.pid')) {
-        $pid = readBenchmarkSchedulerPid($root);
-        if (function_exists('posix_kill')) {
-            @posix_kill($pid, SIGTERM);
-        }
+    $pid = readBenchmarkSchedulerPidOrNull($root);
+    if (null !== $pid && function_exists('posix_kill')) {
+        @posix_kill($pid, SIGTERM);
     }
     throw new RuntimeException('Scheduler fixture did not become ready.');
 }
 
-function readBenchmarkSchedulerPid(string $root): int
+function readBenchmarkSchedulerPidOrNull(string $root): ?int
 {
-    $pid = file_get_contents($root . '/var/energetic/scheduler/process.pid');
+    $pidFile = $root . '/var/energetic/scheduler/process.pid';
+    if (!is_file($pidFile)) {
+        return null;
+    }
+    $pid = @file_get_contents($pidFile);
     if (false === $pid || !ctype_digit(trim($pid))) {
-        throw new RuntimeException('Benchmark fixture scheduler PID is invalid.');
+        return null;
     }
     return (int) trim($pid);
 }
 
+function readBenchmarkSchedulerPid(string $root): int
+{
+    $pid = readBenchmarkSchedulerPidOrNull($root);
+    if (null === $pid) {
+        throw new RuntimeException('Benchmark fixture scheduler PID is invalid.');
+    }
+    return $pid;
+}
+
 function stopBenchmarkFixtureScheduler(string $root): void
 {
-    $pidFile = $root . '/var/energetic/scheduler/process.pid';
-    $pid = is_file($pidFile) ? readBenchmarkSchedulerPid($root) : null;
+    $pid = readBenchmarkSchedulerPidOrNull($root);
     if ($pid === null) {
         return;
     }
@@ -519,7 +547,9 @@ function runBenchmarkFixture(
     bool $blockBenchmark = false,
     bool $failDiCompileRmdirOnce = false,
     bool $failDiCompileRmdirAlways = false,
-    bool $waitAfterTrigger = false
+    bool $waitAfterTrigger = false,
+    string $flakyModuleToggleOnce = '0',
+    string $persistentModuleToggleNoop = '0'
 ): array
 {
     $environment = [
@@ -535,6 +565,8 @@ function runBenchmarkFixture(
         'FAIL_DI_COMPILE_RMDIR_ONCE' => $failDiCompileRmdirOnce ? '1' : '0',
         'FAIL_DI_COMPILE_RMDIR_ALWAYS' => $failDiCompileRmdirAlways ? '1' : '0',
         'BENCHMARK_WAIT_AFTER_TRIGGER' => $waitAfterTrigger ? '1' : '0',
+        'FLAKY_MODULE_TOGGLE_ONCE' => $flakyModuleToggleOnce,
+        'PERSISTENT_MODULE_TOGGLE_NOOP' => $persistentModuleToggleNoop,
     ];
     $command = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($runner)
         . ($debug ? ' --debug' : '')
@@ -974,6 +1006,85 @@ try {
         strpos($moduleFailureOutput, 'Command exit code: 2.') !== false
         && strpos($moduleFailureOutput, 'Injected module:disable failure detail') !== false,
         'Magento CLI failure output was not included in the benchmark error.'
+    );
+
+    $flakyToggleFixture = $fixture . '-flaky-module-toggle';
+    $flakyToggleBin = $flakyToggleFixture . '/bin';
+    $flakyToggleLog = $flakyToggleFixture . '/commands.log';
+    $flakyToggleRoot = prepareBenchmarkFixture(
+        $flakyToggleFixture,
+        $flakyToggleBin,
+        $flakyToggleLog
+    );
+    [$flakyToggleCode, $flakyToggleOutput] = runBenchmarkFixture(
+        $runner,
+        $flakyToggleRoot,
+        $flakyToggleBin,
+        $flakyToggleLog,
+        false,
+        false,
+        false,
+        null,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        '1'
+    );
+    assertBenchmark(
+        $flakyToggleCode === 0,
+        'A module-state change that did not persist once was not retried: ' . $flakyToggleOutput
+    );
+    assertBenchmark(
+        is_file($flakyToggleRoot . '/app/etc/module-toggle-flaked'),
+        'The flaky module toggle fixture was not exercised.'
+    );
+    assertBenchmark(
+        file_get_contents($flakyToggleRoot . '/app/etc/config.php.state')
+            === "ENERGETIC_M2ENERGETIC_ENABLED=1\nENERGETIC_M2ENERGETICCOLLECTOR_ENABLED=1\n",
+        'Module states were not restored after the flaky module toggle.'
+    );
+
+    $persistentToggleFixture = $fixture . '-persistent-module-toggle';
+    $persistentToggleBin = $persistentToggleFixture . '/bin';
+    $persistentToggleLog = $persistentToggleFixture . '/commands.log';
+    $persistentToggleRoot = prepareBenchmarkFixture(
+        $persistentToggleFixture,
+        $persistentToggleBin,
+        $persistentToggleLog
+    );
+    [$persistentToggleCode, $persistentToggleOutput] = runBenchmarkFixture(
+        $runner,
+        $persistentToggleRoot,
+        $persistentToggleBin,
+        $persistentToggleLog,
+        false,
+        false,
+        false,
+        null,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        '0',
+        '1'
+    );
+    assertBenchmark(
+        $persistentToggleCode !== 0,
+        'A module-state change that never persists unexpectedly succeeded.'
+    );
+    assertBenchmark(
+        strpos($persistentToggleOutput, 'Energetic_M2EnergeticCollector module status does not match') !== false
+        && strpos($persistentToggleOutput, 'Command output: Module state change did not persist.') !== false,
+        'Persistent module-state mismatch did not include command diagnostics.'
     );
 
     $diCompileFailureFixture = $fixture . '-di-compile-failure';

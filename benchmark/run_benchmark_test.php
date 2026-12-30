@@ -552,7 +552,8 @@ function runBenchmarkFixture(
     bool $waitAfterTrigger = false,
     string $flakyModuleToggleOnce = '0',
     string $persistentModuleToggleNoop = '0',
-    string $failDiCompileRmdirTimes = '1'
+    string $failDiCompileRmdirTimes = '1',
+    ?string $workerModeRestartCommand = null
 ): array
 {
     $environment = [
@@ -575,6 +576,7 @@ function runBenchmarkFixture(
     $command = escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($runner)
         . ($debug ? ' --debug' : '')
         . ($workerMode ? ' --worker-mode' : '')
+        . ($workerModeRestartCommand !== null ? ' ' . escapeshellarg($workerModeRestartCommand) : '')
         . ($repeats !== null ? ' --repeats ' . escapeshellarg($repeats) : '')
         . ($includeCustomerTargets ? ' --include-customer-targets' : '');
     $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $root, $environment);
@@ -1378,6 +1380,73 @@ try {
             'Now restart your worker mode application (e.g. FrankenPHP container) and press Enter'
         ) === 4,
         'Worker-mode restart prompt was not shown once after each compiled module-state batch.'
+    );
+
+    $workerRestartFixture = $fixture . '-worker-restart-command';
+    $workerRestartBin = $workerRestartFixture . '/bin';
+    $workerRestartLog = $workerRestartFixture . '/commands.log';
+    $workerRestartRoot = prepareBenchmarkFixture(
+        $workerRestartFixture,
+        $workerRestartBin,
+        $workerRestartLog
+    );
+    $workerRestartCommand = 'printf "WORKER_RESTART_MARKER\n" >> "$BENCHMARK_LOG"';
+    [$workerRestartCode, $workerRestartOutput] = runBenchmarkFixture(
+        $runner,
+        $workerRestartRoot,
+        $workerRestartBin,
+        $workerRestartLog,
+        false,
+        false,
+        true,
+        null,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        '0',
+        '0',
+        '1',
+        $workerRestartCommand
+    );
+    assertBenchmark(
+        $workerRestartCode === 0,
+        'Benchmark failed with --worker-mode restart command: ' . $workerRestartOutput
+    );
+    assertBenchmark(
+        strpos($workerRestartOutput, 'Now restart your worker mode application') === false,
+        'Worker-mode restart command must replace the manual restart prompt.'
+    );
+    assertBenchmark(
+        substr_count($workerRestartOutput, 'Restarting worker mode application: ') === 4,
+        'Worker-mode restart command was not announced once after each compiled module-state batch.'
+    );
+    assertBenchmark(
+        substr_count(file_get_contents($workerRestartLog), 'WORKER_RESTART_MARKER') === 4,
+        'Worker-mode restart command was not executed once after each compiled module-state batch.'
+    );
+
+    $helpProcess = proc_open(
+        escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($runner) . ' --help',
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $helpPipes,
+        $root
+    );
+    assertBenchmark(is_resource($helpProcess), 'Cannot launch --help smoke check.');
+    fclose($helpPipes[0]);
+    $helpOutput = stream_get_contents($helpPipes[1])
+        . stream_get_contents($helpPipes[2]);
+    fclose($helpPipes[1]);
+    fclose($helpPipes[2]);
+    assertBenchmark(proc_close($helpProcess) === 0, '--help did not exit successfully.');
+    assertBenchmark(
+        strpos($helpOutput, '--worker-mode [COMMAND]') !== false
+            && strpos($helpOutput, 'optional COMMAND') !== false,
+        '--help does not document --worker-mode and its optional restart command.'
     );
 
     $disabledFixture = $fixture . '-initially-disabled';

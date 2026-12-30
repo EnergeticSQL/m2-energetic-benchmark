@@ -60,6 +60,14 @@ After generating targets you can run main benchmark with:
 php vendor/energetic/m2-energetic-benchmark/benchmark/run_benchmark.php
 ```
 
+With a persistent worker mode application (for example FrankenPHP), pass `--worker-mode`. After each module-state DI compilation the runner then restarts the worker instead of asking you to do it by hand. Pass the restart command as an optional argument:
+
+```bash
+php vendor/energetic/m2-energetic-benchmark/benchmark/run_benchmark.php --worker-mode "docker restart frankenphp"
+```
+
+Without a command, `--worker-mode` prints a prompt and waits for Enter after the DI compilation. Run `--help` for the full option list.
+
 The benchmark requires the Vegeta CLI (`attack`, `report`, and `encode`) and system `curl`. To install that pinned release on Linux x86_64 into `~/.local/bin`:
 
 ```bash

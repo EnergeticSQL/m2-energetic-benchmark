@@ -11,8 +11,11 @@ if (PHP_SAPI !== 'cli') {
 if (in_array('--help', $argv, true)
     || in_array('-h', $argv, true)
 ) {
-    echo "Usage: php run_benchmark.php [--debug] [--worker-mode] [--repeats N] [--include-customer-targets]\n\n";
+    echo "Usage: php run_benchmark.php [--debug] [--worker-mode [COMMAND]] [--repeats N] [--include-customer-targets]\n\n";
     echo "Run from a Magento root. PHP, system curl, Vegeta and existing target files are required.\n";
+    echo "--worker-mode restarts the persistent worker mode application after each module-state DI compilation.\n";
+    echo "  Pass an optional COMMAND (e.g. --worker-mode \"docker restart frankenphp\") as the restart command\n";
+    echo "  to run instead of prompting for a manual restart.\n";
     echo "--repeats N sets the measurement rounds per phase and state (default: 10).\n";
     echo "--include-customer-targets opts in to targets_customer.txt (default: excluded).\n";
     echo "This script uses existing var/energetic/benchmark target files according to samples.txt;\n";
@@ -25,10 +28,12 @@ if (in_array('--help', $argv, true)
 $benchmarkOptions = [
     'debug' => false,
     'worker_mode' => false,
+    'worker_mode_restart_command' => null,
     'include_customer_targets' => false,
     'repeats' => 10,
 ];
 $repeatsProvided = false;
+$workerModeProvided = false;
 for ($argumentIndex = 1; $argumentIndex < count($argv); $argumentIndex++) {
     $argument = $argv[$argumentIndex];
     if ($argument === '--debug') {
@@ -36,11 +41,41 @@ for ($argumentIndex = 1; $argumentIndex < count($argv); $argumentIndex++) {
         continue;
     }
     if ($argument === '--worker-mode') {
+        if ($workerModeProvided) {
+            fwrite(STDERR, "--worker-mode may only be specified once. Use --help for usage.\n");
+            exit(2);
+        }
+        $workerModeProvided = true;
         $benchmarkOptions['worker_mode'] = true;
+        if (isset($argv[$argumentIndex + 1])
+            && strpos($argv[$argumentIndex + 1], '-') !== 0
+        ) {
+            $restartCommand = $argv[++$argumentIndex];
+            if (trim($restartCommand) === '') {
+                fwrite(STDERR, "--worker-mode command must not be empty. Use --help for usage.\n");
+                exit(2);
+            }
+            $benchmarkOptions['worker_mode_restart_command'] = $restartCommand;
+        }
         continue;
     }
     if ($argument === '--include-customer-targets') {
         $benchmarkOptions['include_customer_targets'] = true;
+        continue;
+    }
+    if (strpos($argument, '--worker-mode=') === 0) {
+        if ($workerModeProvided) {
+            fwrite(STDERR, "--worker-mode may only be specified once. Use --help for usage.\n");
+            exit(2);
+        }
+        $workerModeProvided = true;
+        $benchmarkOptions['worker_mode'] = true;
+        $restartCommand = substr($argument, strlen('--worker-mode='));
+        if (trim($restartCommand) === '') {
+            fwrite(STDERR, "--worker-mode command must not be empty. Use --help for usage.\n");
+            exit(2);
+        }
+        $benchmarkOptions['worker_mode_restart_command'] = $restartCommand;
         continue;
     }
     if ($argument === '--repeats') {
@@ -115,6 +150,7 @@ final class EnergeticBenchmarkRunner
     private $debug = false;
     private $waitAfterTrigger = false;
     private $workerMode = false;
+    private $workerModeRestartCommand = null;
     private $includeCustomerTargets = false;
     private $pendingSignal;
     private $recovering = false;
@@ -134,11 +170,13 @@ final class EnergeticBenchmarkRunner
         bool $debug = false,
         bool $workerMode = false,
         int $benchmarkRepeats = self::DEFAULT_BENCHMARK_REPEATS,
-        bool $includeCustomerTargets = false
+        bool $includeCustomerTargets = false,
+        ?string $workerModeRestartCommand = null
     ): void
     {
         $this->debug = $debug;
         $this->workerMode = $workerMode;
+        $this->workerModeRestartCommand = $workerModeRestartCommand;
         $this->includeCustomerTargets = $includeCustomerTargets;
         if ($benchmarkRepeats < 1) {
             throw new RuntimeException('Benchmark repeats must be a positive integer.');
@@ -1113,7 +1151,7 @@ final class EnergeticBenchmarkRunner
             true
         );
         if ($this->workerMode) {
-            $this->promptForWorkerRestart();
+            $this->restartWorkerModeApplication();
         }
     }
 
@@ -1391,19 +1429,63 @@ final class EnergeticBenchmarkRunner
         }
     }
 
+    private function restartWorkerModeApplication(): void
+    {
+        if ($this->workerModeRestartCommand === null) {
+            $this->promptForWorkerRestart();
+            return;
+        }
+
+        $hasProgress = $this->clearProgressForMessage();
+
+        echo sprintf(
+            "Restarting worker mode application: %s\n",
+            $this->workerModeRestartCommand
+        );
+        $this->executeCommand(
+            [$this->resolveShellBinary(), '-c', $this->workerModeRestartCommand],
+            false,
+            'Worker mode restart command failed.',
+            true,
+            'Worker mode restart command'
+        );
+
+        $this->restoreProgressAfterMessage($hasProgress);
+    }
+
+    private function resolveShellBinary(): string
+    {
+        return is_executable('/bin/sh') ? '/bin/sh' : 'sh';
+    }
+
     private function promptForWorkerRestart(): void
     {
-        $hasProgress = $this->progressActive;
-        if ($hasProgress) {
-            if ($this->progressBar !== null) {
-                $this->progressBar->clear();
-            }
-            fwrite(STDERR, PHP_EOL);
-        }
+        $hasProgress = $this->clearProgressForMessage();
 
         echo "Now restart your worker mode application (e.g. FrankenPHP container) and press Enter\n";
         fgets(STDIN);
 
+        $this->restoreProgressAfterMessage($hasProgress);
+    }
+
+    /**
+     * @return bool true when the progress bar was active and must be restored
+     */
+    private function clearProgressForMessage(): bool
+    {
+        if (!$this->progressActive) {
+            return false;
+        }
+        if ($this->progressBar !== null) {
+            $this->progressBar->clear();
+        }
+        fwrite(STDERR, PHP_EOL);
+
+        return true;
+    }
+
+    private function restoreProgressAfterMessage(bool $hasProgress): void
+    {
         if (!$hasProgress) {
             return;
         }
@@ -2042,7 +2124,8 @@ try {
         $benchmarkOptions['debug'],
         $benchmarkOptions['worker_mode'],
         $benchmarkOptions['repeats'],
-        $benchmarkOptions['include_customer_targets']
+        $benchmarkOptions['include_customer_targets'],
+        $benchmarkOptions['worker_mode_restart_command']
     );
 } catch (Throwable $exception) {
     fwrite(STDERR, 'ERROR: ' . $exception->getMessage() . PHP_EOL);

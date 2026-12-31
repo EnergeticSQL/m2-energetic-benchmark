@@ -18,7 +18,7 @@
 
 ### Full Changelog
 
-[https://github.com/M2Energetic/m2-energetic-benchmark/compare/1.2.0...1.2.1](https://github.com/M2Energetic/m2-energetic-benchmark/compare/1.2.0...1.2.1)
+[https://github.com/EnergeticSQL/m2-energetic-benchmark/compare/1.2.0...1.2.1](https://github.com/EnergeticSQL/m2-energetic-benchmark/compare/1.2.0...1.2.1)
 
 ## [1.2.0]
 
@@ -39,4 +39,4 @@
 
 ### Full Changelog
 
-[https://github.com/M2Energetic/m2-energetic-benchmark/compare/1.1.0...1.2.0](https://github.com/M2Energetic/m2-energetic-benchmark/compare/1.1.0...1.2.0)
+[https://github.com/EnergeticSQL/m2-energetic-benchmark/compare/1.1.0...1.2.0](https://github.com/EnergeticSQL/m2-energetic-benchmark/compare/1.1.0...1.2.0)
